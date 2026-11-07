@@ -1,0 +1,25 @@
+name: Ping WordPress cron (positionworks.co.uk)
+
+# IONOS Managed WordPress sets DISABLE_WP_CRON, so nothing on the host runs
+# WordPress scheduled jobs (Gravity Forms Zoho feeds, Action Scheduler, updates).
+# This hits wp-cron.php every 5 minutes. GitHub may delay or skip runs under load;
+# that is fine, the site-side snippet also spawns cron from normal PHP requests.
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Hit wp-cron.php
+        run: |
+          code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 60 "https://positionworks.co.uk/wp-cron.php?doing_wp_cron=$(date +%s)")
+          echo "wp-cron.php returned HTTP $code"
+          test "$code" = "200"
