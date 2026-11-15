@@ -1,11 +1,13 @@
 name: Poll eBay sales
 
 on:
-  # Sparse cron (every ~6h) just RESTARTS the loop. Sparse schedules are
-  # honoured reliably by GitHub; the every-5-min granularity comes from the
-  # in-job loop below, not from cron.
+  # Hourly cron just RESTARTS the loop (the every-5-min granularity comes from
+  # the in-job loop below, not from cron). Hourly, not sparse: GitHub silently
+  # drops scheduled runs, and with the ~5h40m loop + concurrency below an hourly
+  # trigger keeps a run always queued to take over the instant the loop ends, so
+  # a dropped trigger no longer leaves a multi-hour gap (as happened 15 Nov 2026).
   schedule:
-    - cron: "3 */6 * * *"
+    - cron: "3 * * * *"
   workflow_dispatch:
 
 # Only one sync may run at a time. A queued restart starts the moment the
