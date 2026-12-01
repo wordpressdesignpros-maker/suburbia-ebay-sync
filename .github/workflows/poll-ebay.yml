@@ -1,25 +1,25 @@
 name: Poll eBay sales
 
 on:
-  # Hourly cron just RESTARTS the loop (the every-5-min granularity comes from
-  # the in-job loop below, not from cron). Hourly, not sparse: GitHub silently
-  # drops scheduled runs, and with the ~5h40m loop + concurrency below an hourly
-  # trigger keeps a run always queued to take over the instant the loop ends, so
-  # a dropped trigger no longer leaves a multi-hour gap (as happened 15 Nov 2026).
+  # Each run now hands over to the next one itself (see the last step), so the
+  # sheet no longer depends on GitHub's scheduler, which silently drops most
+  # scheduled runs (seen 15 Nov and 1 Dec 2026). The hourly cron is only a
+  # backup to restart the chain if a hand-over ever fails.
   schedule:
     - cron: "3 * * * *"
   workflow_dispatch:
 
-# Only one sync may run at a time. A queued restart starts the moment the
-# current loop finishes, so the hand-off is seamless.
+# Only one sync may run at a time. A queued run starts the moment the current
+# one finishes, so the hand-off is seamless.
 concurrency:
   group: ebay-sync
   cancel-in-progress: false
 
-# contents: write is needed by the keepalive step below so it can push
-# a small commit. Nothing else in this workflow writes to the repo.
+# contents: write for the keepalive commit; actions: write so the last step
+# can dispatch the next run of this workflow.
 permissions:
   contents: write
+  actions: write
 
 jobs:
   poll:
@@ -55,7 +55,9 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Sync every 5 minutes (loop ~5h40m, then a fresh run takes over)
+      # Time-bounded loop: stops cleanly after ~5h20m (well inside the 350 min
+      # timeout) so the hand-over step below always gets to run.
+      - name: Sync every 5 minutes (~5h20m, then hand over to a fresh run)
         env:
           EBAY_APP_ID: ${{ secrets.EBAY_APP_ID }}
           EBAY_CERT_ID: ${{ secrets.EBAY_CERT_ID }}
@@ -73,8 +75,30 @@ jobs:
           MS_REFRESH_TOKEN: ${{ secrets.MS_REFRESH_TOKEN }}
           ONEDRIVE_FILE_ID: ${{ secrets.ONEDRIVE_FILE_ID }}
         run: |
-          for i in $(seq 1 68); do
-            echo "=== sync $i / 68 ==="
+          end=$(( $(date +%s) + 19200 ))
+          i=0
+          while [ "$(date +%s)" -lt "$end" ]; do
+            i=$(( i + 1 ))
+            echo "=== sync $i ==="
             node fetch_ebay.js || echo "sync $i failed, will retry next cycle"
-            if [ "$i" -lt 68 ]; then sleep 300; fi
+            if [ $(( $(date +%s) + 300 )) -lt "$end" ]; then
+              sleep 300
+            else
+              break
+            fi
           done
+
+      # Start the next run. A workflow_dispatch made with GITHUB_TOKEN is
+      # allowed to trigger a new run; it queues behind this one via the
+      # concurrency group and starts the moment this run finishes.
+      - name: Hand over to the next run
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -fsS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/poll-ebay.yml/dispatches" \
+            -d '{"ref":"main"}'
+          echo "next run dispatched"
