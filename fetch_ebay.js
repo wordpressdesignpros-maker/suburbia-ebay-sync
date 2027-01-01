@@ -30,13 +30,21 @@ async function ebayAccessToken(refreshToken) {
   return (await r.json()).access_token;
 }
 
+// eBay answers 204 No Content (an empty body) when an account has no orders or
+// transactions in the window. Treat that as an empty page, not a failure:
+// a quiet store used to be flagged "NOT SYNCED: re-authorise" because of it.
+async function readJson(r) {
+  const text = await r.text();
+  return text.trim() ? JSON.parse(text) : {};
+}
+
 async function ebayFetchOrders(accessToken, sinceIso) {
   const orders = [];
   let url = `https://api.ebay.com/sell/fulfillment/v1/order?${new URLSearchParams({ filter: `creationdate:[${sinceIso}..]`, limit: "200" })}`;
   while (url) {
     const r = await fetch(url, { headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" } });
     if (!r.ok) throw new Error(`eBay order fetch failed: ${r.status} ${await r.text()}`);
-    const j = await r.json();
+    const j = await readJson(r);
     if (j.orders) orders.push(...j.orders);
     url = j.next || null;
   }
@@ -61,7 +69,7 @@ async function ebayFetchTransactions(accessToken, sinceIso) {
     const u = new URL(url);
     const r = await fetch(url, { headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json", ...signHeaders("GET", u.pathname, u.host) } });
     if (!r.ok) throw new Error(`eBay finances fetch failed: ${r.status} ${await r.text()}`);
-    const j = await r.json();
+    const j = await readJson(r);
     if (j.transactions) txns.push(...j.transactions);
     url = j.next || null;
   }
