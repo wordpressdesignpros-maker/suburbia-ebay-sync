@@ -3,18 +3,20 @@
 // tabs (Jun-Dec 2026) were styled in the uploaded workbook, so a new tab would
 // otherwise look bare (first seen with Jan 2027). This script gives the current
 // and previous UK month tabs the same look as those originals, once per tab:
-// a tab whose A1 title is empty is treated as unstyled. Every call is
-// best-effort and logged; nothing here can break the order sync.
+// a tab whose A1 title is empty is treated as unstyled. It also highlights
+// today's order rows every cycle, because Graph could not create the
+// conditional format the original tabs use for that (seen 1 Jan 2027).
+// Every call is best-effort and logged; nothing here can break the order sync.
 
 const MONTHS = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
-const NAVY = "#1F3864", BLUE = "#2E75B6", GRID = "#BFBFBF", GBP = "£#,##0.00";
+const NAVY = "#1F3864", BLUE = "#2E75B6", GRID = "#BFBFBF", TODAY = "#FFF2CC", GBP = "£#,##0.00";
 const TITLE = "Suburbia — eBay (auto-updated)";
 
 async function msToken() {
   const tenant = process.env.MS_TENANT_ID || "consumers";
   const p = { client_id: process.env.MS_CLIENT_ID, grant_type: "refresh_token", refresh_token: process.env.MS_REFRESH_TOKEN, scope: "Files.ReadWrite offline_access" };
   if (process.env.MS_CLIENT_SECRET) p.client_secret = process.env.MS_CLIENT_SECRET;
-  const r = await fetch(`https://login.microsoftonline.com/${process.env.MS_TENANT_ID ? tenant : "consumers"}/oauth2/v2.0/token`, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(p) });
+  const r = await fetch(`https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token`, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(p) });
   if (!r.ok) throw new Error(`Microsoft token refresh failed: ${r.status} ${await r.text()}`);
   return (await r.json()).access_token;
 }
@@ -42,7 +44,7 @@ async function step(label, fn) {
 }
 
 function londonParts(date) {
-  const f = new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/London", year: "numeric", month: "2-digit" });
+  const f = new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/London", year: "numeric", month: "2-digit", day: "2-digit" });
   const o = {};
   for (const p of f.formatToParts(date)) if (p.type !== "literal") o[p.type] = p.value;
   return o;
@@ -58,9 +60,6 @@ async function styleTab(token, tab) {
       await fmt(addr, `borders/${side}`, { style: "Continuous", weight: "Thin", color: GRID });
     }
   };
-
-  // Gridlines off, like the original tabs (not every Graph version supports it).
-  await step("gridlines", () => g(token, ws(tab), "PATCH", { showGridlines: false }));
 
   // Column widths (points) and the title / band row heights.
   const widths = { A: 58, B: 105, C: 53, D: 210, E: 47, G: 53, H: 11, I: 58, J: 126, K: 68, L: 53, M: 11, N: 95, O: 63, P: 11, Q: 150, R: 63, U: 11, V: 210, W: 47, X: 58 };
@@ -111,22 +110,6 @@ async function styleTab(token, tab) {
   await numFmt("W6:W100", 95, 1, "#,##0");
   await numFmt("X6:X100", 95, 1, GBP);
 
-  // Highlight today's order rows, like the original tabs. Conditional formats
-  // may only be on Graph beta, so try v1.0 first, then beta.
-  await step("today highlight", async () => {
-    let lastErr;
-    for (const ver of ["v1.0", "beta"]) {
-      try {
-        const base = `${rng(tab, "A6:G400", ver)}/conditionalFormats`;
-        const cf = await g(token, `${base}/add`, "POST", { type: "Custom" });
-        await g(token, `${base}/${encodeURIComponent(cf.id)}/custom/rule`, "PATCH", { formula: '=$A6=TEXT(TODAY(),"dd.mm.yyyy")' });
-        await g(token, `${base}/${encodeURIComponent(cf.id)}/custom/format/fill`, "PATCH", { color: "#FFF2CC" });
-        return;
-      } catch (e) { lastErr = e; }
-    }
-    throw lastErr;
-  });
-
   // Title last: it is also the "already styled" marker, so a run that dies
   // part way through simply tries again next cycle.
   await merge("A1:G1");
@@ -135,21 +118,41 @@ async function styleTab(token, tab) {
   console.log(`style: ${tab} styled`);
 }
 
+// Rows are sorted newest first, so today's orders are a block at the top of
+// the income area. Clear any old static highlight, then fill today's block.
+// On the previous month's tab this only clears (its last day is no longer today).
+async function highlightToday(token, tab, todayStr, isCurrent) {
+  await step(`today highlight ${tab}`, async () => {
+    await g(token, `${rng(tab, "A6:G2000")}/format/fill/clear`, "POST");
+    if (!isCurrent) return;
+    const col = await g(token, `${rng(tab, "A6:A400")}?$select=values`);
+    const vals = (col && col.values) || [];
+    let n = 0;
+    while (n < vals.length && String(vals[n][0]) === todayStr) n++;
+    if (n > 0) await g(token, `${rng(tab, `A6:G${5 + n}`)}/format/fill`, "PATCH", { color: TODAY });
+  });
+}
+
 async function main() {
   if (!process.env.ONEDRIVE_FILE_ID) throw new Error("ONEDRIVE_FILE_ID not set");
   const token = await msToken();
   const sheets = ((await g(token, `${WB()}/worksheets?$select=name`)).value || []).map((w) => w.name);
   const now = londonParts(new Date());
+  const todayStr = `${now.day}.${now.month}.${now.year}`;
   let y = +now.year, m = +now.month;
-  const tabs = [`${MONTHS[m - 1]} ${y}`];
+  const current = `${MONTHS[m - 1]} ${y}`;
   m -= 1; if (m < 1) { m = 12; y -= 1; }
-  tabs.push(`${MONTHS[m - 1]} ${y}`);
-  for (const tab of tabs) {
+  const previous = `${MONTHS[m - 1]} ${y}`;
+  for (const tab of [current, previous]) {
     if (!sheets.includes(tab)) continue;
     const a1 = await g(token, `${rng(tab, "A1")}?$select=values`);
     const title = a1 && a1.values && a1.values[0] && a1.values[0][0];
-    if (title) continue;
-    await styleTab(token, tab);
+    if (!title) await styleTab(token, tab);
+    // Only tabs this script created need the static highlight; the original
+    // tabs (up to Dec 2026) carry a conditional format that does it already.
+    const key = y * 12 + m; // previous month's key
+    const tabKey = (+tab.slice(4)) * 12 + MONTHS.indexOf(tab.slice(0, 3)) + 1;
+    if (tabKey >= 2027 * 12 + 1) await highlightToday(token, tab, todayStr, tab === current);
   }
 }
 
