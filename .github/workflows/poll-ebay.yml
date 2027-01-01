@@ -81,6 +81,7 @@ jobs:
             i=$(( i + 1 ))
             echo "=== sync $i ==="
             node fetch_ebay.js || echo "sync $i failed, will retry next cycle"
+            node style_tabs.js || echo "styling skipped this cycle"
             if [ $(( $(date +%s) + 300 )) -lt "$end" ]; then
               sleep 300
             else
