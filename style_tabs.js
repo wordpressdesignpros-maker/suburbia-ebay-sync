@@ -6,6 +6,7 @@
 // a tab whose A1 title is empty is treated as unstyled. It also highlights
 // today's order rows every cycle, because Graph could not create the
 // conditional format the original tabs use for that (seen 1 Jan 2027).
+// From 2027 it also builds the "Year <yyyy>" summary tab once per year.
 // Every call is best-effort and logged; nothing here can break the order sync.
 
 const MONTHS = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
@@ -133,6 +134,50 @@ async function highlightToday(token, tab, todayStr, isCurrent) {
   });
 }
 
+// Year <yyyy> summary tab, same layout as the original "Year 2026" tab: one row
+// per month pulling that month's SUMMARY box (O4:O13), plus a TOTAL row.
+// INDIRECT is used so months whose tab does not exist yet simply show 0 and
+// fill in by themselves once the sync creates the tab.
+async function ensureYearTab(token, sheets, year) {
+  const tab = `Year ${year}`;
+  if (!sheets.includes(tab)) {
+    await g(token, `${WB()}/worksheets/add`, "POST", { name: tab });
+    console.log(`style: created ${tab}`);
+  } else {
+    const a1 = await g(token, `${rng(tab, "A1")}?$select=values`);
+    if (a1 && a1.values && a1.values[0] && a1.values[0][0]) return; // already built
+  }
+  const fmt = (addr, part, body) => step(`${tab} ${addr} ${part || "format"}`, () => g(token, `${rng(tab, addr)}/format${part ? "/" + part : ""}`, "PATCH", body));
+  const src = ["O4", "O5", "O6", "O7", "O8", "O9", "O10", "O11", "O13"]; // sales, refunds, net income, fees, ads, postage, other, net profit, orders
+  const rows = MONTHS.map((mon) => [mon, ...src.map((c) => `=IFERROR(INDIRECT("'${mon} ${year}'!${c}"),0)`)]);
+  const total = ["TOTAL", ..."BCDEFGHIJ".split("").map((c) => `=SUM(${c}4:${c}15)`)];
+
+  await step(`${tab} headers`, () => g(token, rng(tab, "A3:J3"), "PATCH", { values: [["MONTH", "ITEM SALES", "REFUNDS", "NET INCOME", "EBAY FEES", "ADS", "POSTAGE", "OTHER", "NET PROFIT", "ORDERS"]] }));
+  await step(`${tab} formulas`, () => g(token, rng(tab, "A4:J16"), "PATCH", { formulas: [...rows, total] }));
+  await step(`${tab} numberFormat`, () => g(token, rng(tab, "B4:J16"), "PATCH", { numberFormat: Array.from({ length: 13 }, () => [...Array(8).fill(GBP), "#,##0"]) }));
+
+  await fmt("A1", "", { columnWidth: 70 });
+  for (const c of "BCDEFGHIJ") await fmt(`${c}1`, "", { columnWidth: 80 });
+  await fmt("A1", "", { rowHeight: 24 });
+  await fmt("A3:J3", "fill", { color: BLUE });
+  await fmt("A3:J3", "font", { bold: true, color: "#FFFFFF", size: 11, name: "Calibri" });
+  await fmt("A3:J3", "", { horizontalAlignment: "Center", verticalAlignment: "Center" });
+  await fmt("B4:J16", "", { horizontalAlignment: "Right" });
+  for (let r = 5; r <= 15; r += 2) await fmt(`A${r}:J${r}`, "fill", { color: "#F2F2F2" });
+  await fmt("A16:J16", "fill", { color: "#DDEBF7" });
+  await fmt("A16:J16", "font", { bold: true });
+  for (const side of ["EdgeTop", "EdgeBottom", "EdgeLeft", "EdgeRight", "InsideVertical", "InsideHorizontal"]) {
+    await fmt("A3:J16", `borders/${side}`, { style: "Continuous", weight: "Thin", color: GRID });
+  }
+  await step(`${tab} tab colour`, () => g(token, ws(tab), "PATCH", { tabColor: NAVY }));
+
+  // Title last: it marks the tab as finished.
+  await step(`${tab} merge title`, () => g(token, `${rng(tab, "A1:J1")}/merge`, "POST", { across: false }));
+  await fmt("A1:J1", "font", { bold: true, color: NAVY, size: 16, name: "Calibri" });
+  await step(`${tab} title`, () => g(token, rng(tab, "A1"), "PATCH", { values: [[`YEAR-TO-DATE ${year}`]] }));
+  console.log(`style: ${tab} built`);
+}
+
 async function main() {
   if (!process.env.ONEDRIVE_FILE_ID) throw new Error("ONEDRIVE_FILE_ID not set");
   const token = await msToken();
@@ -150,10 +195,10 @@ async function main() {
     if (!title) await styleTab(token, tab);
     // Only tabs this script created need the static highlight; the original
     // tabs (up to Dec 2026) carry a conditional format that does it already.
-    const key = y * 12 + m; // previous month's key
     const tabKey = (+tab.slice(4)) * 12 + MONTHS.indexOf(tab.slice(0, 3)) + 1;
     if (tabKey >= 2027 * 12 + 1) await highlightToday(token, tab, todayStr, tab === current);
   }
+  if (+now.year >= 2027) await step(`Year ${now.year} tab`, () => ensureYearTab(token, sheets, +now.year));
 }
 
 main().catch((e) => { console.log(`style: skipped this cycle (${e.message})`); });
